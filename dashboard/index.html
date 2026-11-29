@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading Agent v3 · Dashboard</title>
+<style>
+  :root{
+    --bg:#0b0e14; --panel:#121722; --panel2:#171d2a; --line:#232b3b;
+    --text:#e6e9ef; --muted:#8a93a6; --green:#22c55e; --red:#ef4444;
+    --amber:#f59e0b; --blue:#60a5fa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;
+    padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
+  header h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.2px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .pill{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+  .pill.ok{color:var(--green);border-color:#1f4d33}
+  .pill.bad{color:var(--red);border-color:#5b2020}
+  .pill.warn{color:var(--amber);border-color:#5a4210}
+  button{font:inherit;font-size:12px;padding:5px 11px;border-radius:6px;border:1px solid var(--line);
+    background:var(--panel2);color:var(--text);cursor:pointer}
+  button:hover{border-color:#3a4558}
+  button.danger{border-color:#5b2020;color:#fca5a5}
+  main{padding:18px 20px;max-width:1400px;margin:0 auto;display:grid;gap:16px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .kpi .l{color:var(--muted);font-size:12px}
+  .kpi .v{font:600 22px/1.2 var(--mono);margin-top:4px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:900px){.grid2{grid-template-columns:1fr}}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  section h2{font-size:13px;font-weight:600;margin:0;padding:10px 14px;border-bottom:1px solid var(--line);
+    display:flex;justify-content:space-between;align-items:center}
+  section h2 small{color:var(--muted);font-weight:400}
+  .body{padding:12px 14px}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:6px 16px}
+  .kv div:nth-child(odd){color:var(--muted)}
+  .kv div:nth-child(even){font-family:var(--mono);text-align:right}
+  .tablewrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+  th{color:var(--muted);font-weight:500;font-size:12px;background:var(--panel2);position:sticky;top:0}
+  th:first-child,td:first-child{text-align:left}
+  td{font-family:var(--mono)}
+  td.txt{font-family:inherit;text-align:left;white-space:normal;max-width:380px;color:var(--muted)}
+  tr:last-child td{border-bottom:none}
+  .pos{color:var(--green)} .neg{color:var(--red)} .mut{color:var(--muted)}
+  .empty{color:var(--muted);padding:18px 14px;text-align:center}
+  .regime{font:700 20px var(--mono)}
+  .err{background:#2a1215;border:1px solid #5b2020;color:#fca5a5;border-radius:8px;padding:10px 14px;display:none}
+  footer{color:var(--muted);font-size:12px;text-align:center;padding:8px 0 20px}
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1>Quant + AI Futures Agent v3</h1>
+    <span id="mode" class="pill">…</span>
+    <span id="exch" class="pill">…</span>
+    <span id="tf" class="pill">…</span>
+  </div>
+  <div class="row">
+    <span id="ks" class="pill">kill-switch …</span>
+    <button id="ksBtn" class="danger">Kill-switch</button>
+    <span id="updated" class="pill">yenilənir…</span>
+    <button id="refresh">Yenilə</button>
+  </div>
+</header>
+
+<main>
+  <div id="err" class="err"></div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="l">Balans (equity)</div><div class="v" id="k_eq">—</div></div>
+    <div class="kpi"><div class="l">ROI</div><div class="v" id="k_roi">—</div></div>
+    <div class="kpi"><div class="l">Realized PnL</div><div class="v" id="k_pnl">—</div></div>
+    <div class="kpi"><div class="l">Sərbəst balans</div><div class="v" id="k_free">—</div></div>
+    <div class="kpi"><div class="l">İstifadə olunan marja</div><div class="v" id="k_margin">—</div></div>
+    <div class="kpi"><div class="l">Açıq pozisiya</div><div class="v" id="k_open">—</div></div>
+    <div class="kpi"><div class="l">Ödənmiş komissiya</div><div class="v" id="k_fees">—</div></div>
+    <div class="kpi"><div class="l">Bu gün itki</div><div class="v" id="k_dloss">—</div></div>
+  </div>
+
+  <div class="grid2">
+    <section>
+      <h2>BTC Market Regime <small id="r_time"></small></h2>
+      <div class="body">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <span class="regime" id="r_regime">—</span>
+          <span class="row"><span id="r_long" class="pill">LONG</span><span id="r_short" class="pill">SHORT</span></span>
+        </div>
+        <div class="kv" id="r_kv"></div>
+        <p class="mut" id="r_note" style="margin:10px 0 0"></p>
+      </div>
+    </section>
+    <section>
+      <h2>Performans <small>bağlı trade-lər</small></h2>
+      <div class="body"><div class="kv" id="a_kv"></div></div>
+    </section>
+  </div>
+
+  <section>
+    <h2>Açıq pozisiyalar <small id="p_cnt"></small></h2>
+    <div class="tablewrap" id="openPos"></div>
+  </section>
+
+  <section>
+    <h2>Son siqnallar <small>quant setup + AI qərarı</small></h2>
+    <div class="tablewrap" id="signals"></div>
+  </section>
+
+  <div class="grid2">
+    <section>
+      <h2>Scanner — top coin-lər <small id="s_meta"></small></h2>
+      <div class="tablewrap" id="scanner" style="max-height:420px;overflow-y:auto"></div>
+    </section>
+    <section>
+      <h2>Bağlı pozisiyalar <small>son 30</small></h2>
+      <div class="tablewrap" id="closedPos" style="max-height:420px;overflow-y:auto"></div>
+    </section>
+  </div>
+</main>
+<footer>Hər 30 saniyədən bir avtomatik yenilənir · API: <span id="apiBase"></span></footer>
+
+<script>
+const API = location.pathname.replace(/\/[^/]*$/, '') + '/api';
+document.getElementById('apiBase').textContent = API;
+const $ = id => document.getElementById(id);
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num = (v, d = 2) => (v === null || v === undefined || v === '' || isNaN(v)) ? '—'
+  : Number(v).toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d});
+const usd = v => (v === null || v === undefined) ? '—' : '$' + num(v);
+const price = v => {
+  if (v === null || v === undefined) return '—';
+  const a = Math.abs(v);
+  return num(v, a >= 1000 ? 1 : a >= 1 ? 4 : a >= 0.01 ? 5 : 7);
+};
+const sign = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+const signed = (v, f = usd) => (v === null || v === undefined) ? '—'
+  : `<span class="${sign(v)}">${v > 0 ? '+' : ''}${f(v)}</span>`;
+const pct = v => num(v) + '%';
+const sym = s => esc(String(s || '').replace(':USDT', ''));
+const time = t => t ? new Date(t).toLocaleString('az-AZ', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}) : '—';
+const setHTML = (id, h) => { $(id).innerHTML = h; };
+
+function table(rows, cols, emptyText) {
+  if (!rows || !rows.length) return `<div class="empty">${emptyText}</div>`;
+  return `<table><thead><tr>${cols.map(c => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${
+    rows.map(r => `<tr>${cols.map(c => {
+      const cls = c[2] ? ` class="${c[2]}"` : '';
+      return `<td${cls}>${c[1](r)}</td>`;
+    }).join('')}</tr>`).join('')
+  }</tbody></table>`;
+}
+
+async function get(path) {
+  const r = await fetch(API + path, {cache: 'no-store'});
+  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
+  return r.json();
+}
+
+let killActive = false;
+
+async function load() {
+  const results = await Promise.allSettled([
+    get('/health'), get('/wallet'), get('/regime'), get('/analytics'),
+    get('/positions?status=OPEN&limit=50'), get('/positions?limit=30'),
+    get('/signals?limit=25'), get('/scanner'),
+  ]);
+  const errs = results.filter(r => r.status === 'rejected').map(r => r.reason.message);
+  $('err').style.display = errs.length ? 'block' : 'none';
+  $('err').textContent = errs.length ? 'Xəta: ' + errs.join(' · ') : '';
+  const [health, wallet, regime, analytics, openPos, allPos, signals, scanner] =
+    results.map(r => r.status === 'fulfilled' ? r.value : null);
+
+  if (health) {
+    $('mode').textContent = health.mode;
+    $('mode').className = 'pill ' + (health.mode === 'live' ? 'bad' : health.mode === 'testnet' ? 'warn' : 'ok');
+    $('exch').textContent = `${health.exchange} · ${health.leverage}x · risk ${num(health.risk_per_trade_pct, 1)}%`;
+    $('tf').textContent = health.timeframes;
+    killActive = !!health.kill_switch_active;
+    $('ks').textContent = 'kill-switch ' + (killActive ? 'AKTİV' : 'off');
+    $('ks').className = 'pill ' + (killActive ? 'bad' : 'ok');
+    $('ksBtn').textContent = killActive ? 'Trading-i aç' : 'Trading-i dayandır';
+    $('k_dloss').innerHTML = usd(health.daily_realized_loss_usd);
+  }
+
+  if (wallet) {
+    $('k_eq').textContent = usd(wallet.live_equity_usd);
+    $('k_roi').innerHTML = signed(wallet.roi_pct, pct);
+    $('k_pnl').innerHTML = signed(wallet.realized_pnl_usd);
+    $('k_free').textContent = usd(wallet.free_balance_usd);
+    $('k_margin').textContent = usd(wallet.used_margin_usd);
+    $('k_open').textContent = wallet.open_positions ?? '—';
+    $('k_fees').textContent = usd(wallet.total_fees_paid_usd);
+  }
+
+  if (regime && regime.regime) {
+    const rg = regime.regime;
+    $('r_regime').textContent = rg;
+    $('r_regime').className = 'regime ' + (/BULL/.test(rg) ? 'pos' : /BEAR/.test(rg) ? 'neg' : 'mut');
+    $('r_long').className = 'pill ' + (regime.allow_long ? 'ok' : 'bad');
+    $('r_long').textContent = 'LONG ' + (regime.allow_long ? '✓' : '✕');
+    $('r_short').className = 'pill ' + (regime.allow_short ? 'ok' : 'bad');
+    $('r_short').textContent = 'SHORT ' + (regime.allow_short ? '✓' : '✕');
+    $('r_time').textContent = time(regime.checked_at);
+    $('r_note').textContent = regime.note || '';
+    setHTML('r_kv', [
+      ['BTC qiyməti', usd(regime.btc_price)],
+      ['4s dəyişmə', signed(regime.btc_4h_change_pct, pct)],
+      ['EMA20 (4s)', usd(regime.btc_htf_ema20)],
+      ['EMA50 (4s)', usd(regime.btc_htf_ema50)],
+      ['EMA200 (4s)', usd(regime.btc_htf_ema200)],
+      ['ADX (4s)', num(regime.btc_htf_adx)],
+    ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join(''));
+  } else if (regime) {
+    $('r_regime').textContent = regime.status || '—';
+  }
+
+  if (analytics) {
+    if (!analytics.closed_trades) {
+      setHTML('a_kv', `<div>Bağlı trade</div><div>0</div><div>Status</div><div class="mut">${esc(analytics.message || 'Hələ trade yoxdur')}</div>`);
+    } else {
+      const rows = [
+        ['Bağlı trade', analytics.closed_trades],
+        ['Qazanc / itki', `${analytics.wins} / ${analytics.losses}`],
+        ['Win rate', pct(analytics.win_rate_pct)],
+        ['Profit factor', num(analytics.profit_factor)],
+        ['Net PnL', signed(analytics.net_pnl_usd)],
+        ['Expectancy / trade', signed(analytics.expectancy_usd_per_trade)],
+        ['Orta qazanc', usd(analytics.avg_win_usd)],
+        ['Orta itki', usd(analytics.avg_loss_usd)],
+        ['Orta R', num(analytics.avg_r_multiple)],
+      ];
+      for (const [st, s] of Object.entries(analytics.by_setup || {})) {
+        rows.push([`Setup: ${esc(st)}`, `${s.wins}/${s.trades} · ${signed(s.pnl_usd)}`]);
+      }
+      setHTML('a_kv', rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join(''));
+    }
+  }
+
+  if (openPos) {
+    $('p_cnt').textContent = openPos.length ? `${openPos.length} ədəd` : '';
+    setHTML('openPos', table(openPos, [
+      ['Coin', r => sym(r.symbol)],
+      ['Tərəf', r => `<span class="${r.side === 'LONG' ? 'pos' : 'neg'}">${esc(r.side)}</span>`],
+      ['Setup', r => esc(r.setup_type || '—')],
+      ['Lev', r => r.leverage + 'x'],
+      ['Giriş', r => price(r.entry_price)],
+      ['SL', r => price(r.stop_loss)],
+      ['TP', r => price(r.take_profit)],
+      ['Marja', r => usd(r.margin_usd)],
+      ['Notional', r => usd(r.notional_usd)],
+      ['Risk', r => usd(r.risk_usd)],
+      ['Trailing', r => r.trailing_active ? '<span class="pos">aktiv</span>' : '<span class="mut">—</span>'],
+      ['Açılıb', r => time(r.opened_at)],
+    ], 'Açıq pozisiya yoxdur'));
+  }
+
+  if (allPos) {
+    const closed = allPos.filter(p => p.status !== 'OPEN');
+    setHTML('closedPos', table(closed, [
+      ['Coin', r => sym(r.symbol)],
+      ['Tərəf', r => `<span class="${r.side === 'LONG' ? 'pos' : 'neg'}">${esc(r.side)}</span>`],
+      ['PnL', r => signed(r.realized_pnl_usd)],
+      ['R', r => r.r_multiple != null ? signed(r.r_multiple, v => num(v)) : '—'],
+      ['Status', r => esc(r.status)],
+      ['Bağlanıb', r => time(r.closed_at)],
+    ], 'Hələ bağlı pozisiya yoxdur'));
+  }
+
+  if (signals) {
+    setHTML('signals', table(signals, [
+      ['Vaxt', r => time(r.created_at)],
+      ['Coin', r => sym(r.symbol)],
+      ['Action', r => `<span class="${r.action === 'LONG' ? 'pos' : r.action === 'SHORT' ? 'neg' : 'mut'}">${esc(r.action)}</span>`],
+      ['Setup', r => esc(r.setup_type || '—')],
+      ['AI', r => `<span class="${r.ai_verdict === 'APPROVE' ? 'pos' : r.ai_verdict === 'VETO' ? 'neg' : 'mut'}">${esc(r.ai_verdict || '—')}</span>`],
+      ['Güvən', r => r.confidence != null ? num(r.confidence * 100, 0) + '%' : '—'],
+      ['Giriş', r => price(r.entry_price)],
+      ['SL', r => price(r.stop_loss)],
+      ['TP', r => price(r.take_profit)],
+      ['Risk OK', r => r.risk_approved ? '<span class="pos">✓</span>' : '<span class="neg">✕</span>'],
+      ['Səbəb', r => esc(r.risk_note || r.reasoning || ''), 'txt'],
+    ], 'Hələ siqnal yoxdur — quant engine uyğun setup tapanda burada görünəcək'));
+  }
+
+  if (scanner && scanner.top_movers) {
+    $('s_meta').textContent = `${scanner.selected_for_deep_scan}/${scanner.liquid_candidates} likvid · ${scanner.total_usdt_perps_on_exchange} perp · ${time(scanner.scanned_at)}`;
+    setHTML('scanner', table(scanner.top_movers, [
+      ['Coin', r => sym(r.symbol)],
+      ['Qiymət', r => price(r.last)],
+      ['24s %', r => signed(r.change_24h_pct, pct)],
+      ['24s həcm', r => '$' + num(r.quote_volume_24h / 1e6, 1) + 'M'],
+      ['Skor', r => num(r.score, 0)],
+    ], 'Scanner məlumatı yoxdur'));
+  } else if (scanner) {
+    setHTML('scanner', `<div class="empty">${esc(scanner.status || 'Scanner məlumatı yoxdur')}</div>`);
+  }
+
+  $('updated').textContent = 'yeniləndi ' + new Date().toLocaleTimeString('az-AZ');
+}
+
+$('refresh').onclick = () => load();
+$('ksBtn').onclick = async () => {
+  const next = killActive ? 'off' : 'on';
+  const msg = next === 'on'
+    ? 'Kill-switch aktiv edilsin? Agent yeni trade açmayacaq.'
+    : 'Kill-switch söndürülsün? Agent yenidən trade aça biləcək.';
+  if (!confirm(msg)) return;
+  try {
+    const r = await fetch(`${API}/risk/kill-switch/${next}`, {method: 'POST'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  } catch (e) { alert('Alınmadı: ' + e.message); }
+  load();
+};
+
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>
