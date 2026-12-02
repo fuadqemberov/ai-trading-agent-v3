@@ -3,6 +3,23 @@ from typing import Optional
 import pandas as pd
 
 
+@dataclass(frozen=True)
+class StrategyParams:
+    """Every tunable of the entry engine in one place (shared by the worker and the backtester)."""
+    min_adx: float = 20.0
+    atr_sl_mult: float = 1.5
+    atr_tp_mult: float = 3.0
+    breakout_vol_ratio: float = 1.4
+    enable_breakout: bool = True
+    enable_pullback: bool = True
+    enable_long: bool = True
+    enable_short: bool = True
+    # Skip the entry when price has already run more than N x ATR past the signal candle close
+    # (0 = disabled). Protects against chasing a breakout that was detected late.
+    max_chase_atr: float = 0.0
+    donchian_period: int = 20            # 20 or 55 (columns produced by compute_indicators)
+
+
 @dataclass
 class QuantSetup:
     symbol: str
@@ -42,6 +59,7 @@ def evaluate_quant_setup(
     min_adx: float = 20.0,
     atr_sl_mult: float = 1.5,
     atr_tp_mult: float = 3.0,
+    params: Optional[StrategyParams] = None,
 ) -> Optional[QuantSetup]:
     """
     Deterministic Quantitative Entry Engine (replaces weak RSI knife-catching).
@@ -55,14 +73,18 @@ def evaluate_quant_setup(
             with RSI in healthy continuation zone (40-58 for LONG, 42-60 for SHORT) + MACD turning.
       5. Dynamic ATR-based Stop-Loss & Take-Profit (minimum 1:2 R:R).
     """
+    if params is None:
+        params = StrategyParams(min_adx=min_adx, atr_sl_mult=atr_sl_mult, atr_tp_mult=atr_tp_mult)
+    min_adx, atr_sl_mult, atr_tp_mult = params.min_adx, params.atr_sl_mult, params.atr_tp_mult
+
     adx = snapshot.get("adx_14")
     atr = snapshot.get("atr_14")
     rsi = snapshot.get("rsi_14")
     vol_ratio = snapshot.get("vol_ratio") or 1.0
     plus_di = snapshot.get("plus_di") or 0.0
     minus_di = snapshot.get("minus_di") or 0.0
-    don_high = snapshot.get("donchian_high_20")
-    don_low = snapshot.get("donchian_low_20")
+    don_high = snapshot.get(f"donchian_high_{params.donchian_period}")
+    don_low = snapshot.get(f"donchian_low_{params.donchian_period}")
 
     if not atr or atr <= 0 or adx is None or rsi is None:
         return None
@@ -85,20 +107,26 @@ def evaluate_quant_setup(
     is_btc = symbol.startswith("BTC/")
     allow_long = True if (not enable_btc_filter or is_btc) else bool(btc_regime.get("allow_long", True))
     allow_short = True if (not enable_btc_filter or is_btc) else bool(btc_regime.get("allow_short", True))
+    allow_long = allow_long and params.enable_long
+    allow_short = allow_short and params.enable_short
+
+    if params.max_chase_atr > 0 and abs(live_px - close) > params.max_chase_atr * atr:
+        return None
 
     # --- LONG SETUPS (Only when HTF is BULLISH & BTC allows LONG) ---
     if htf_trend == "BULLISH" and allow_long and close > ema50 and ema20 > ema50:
         # Setup A: Momentum Breakout above 20-candle Donchian High with volume
         if (
-            don_high
+            params.enable_breakout
+            and don_high
             and close > don_high
             and close > open_px
-            and vol_ratio >= 1.4
+            and vol_ratio >= params.breakout_vol_ratio
             and plus_di > minus_di
             and rsi < 74  # Avoid extreme exhausted blow-offs
         ):
-            sl = round(live_px - atr * atr_sl_mult, 6)
-            tp = round(live_px + atr * atr_tp_mult, 6)
+            sl = round(live_px - atr * atr_sl_mult, 10)
+            tp = round(live_px + atr * atr_tp_mult, 10)
             strength = int(5 + min(3, vol_ratio) + (1 if adx >= 28 else 0))
             return QuantSetup(
                 symbol=symbol,
@@ -116,15 +144,16 @@ def evaluate_quant_setup(
         # Setup B: Trend Pullback to EMA20 with bullish candle rejection & momentum resumption
         touched_ema20 = low <= ema20 * 1.003 and close > ema20 and close > open_px
         if (
-            touched_ema20
+            params.enable_pullback
+            and touched_ema20
             and close > ema200
             and 40 <= rsi <= 60
             and macd_hist > macd_prev
             and plus_di > minus_di
         ):
-            sl = round(min(low - atr * 0.4, live_px - atr * atr_sl_mult), 6)
+            sl = round(min(low - atr * 0.4, live_px - atr * atr_sl_mult), 10)
             risk_dist = max(live_px - sl, atr * 0.8)
-            tp = round(live_px + risk_dist * (atr_tp_mult / atr_sl_mult), 6)
+            tp = round(live_px + risk_dist * (atr_tp_mult / atr_sl_mult), 10)
             strength = int(4 + (1 if vol_ratio >= 1.2 else 0) + (1 if adx >= 25 else 0))
             return QuantSetup(
                 symbol=symbol,
@@ -143,15 +172,16 @@ def evaluate_quant_setup(
     if htf_trend == "BEARISH" and allow_short and close < ema50 and ema20 < ema50:
         # Setup A: Momentum Breakdown below 20-candle Donchian Low with volume
         if (
-            don_low
+            params.enable_breakout
+            and don_low
             and close < don_low
             and close < open_px
-            and vol_ratio >= 1.4
+            and vol_ratio >= params.breakout_vol_ratio
             and minus_di > plus_di
             and rsi > 26  # Avoid shorting right into exhausted panic bottom
         ):
-            sl = round(live_px + atr * atr_sl_mult, 6)
-            tp = round(live_px - atr * atr_tp_mult, 6)
+            sl = round(live_px + atr * atr_sl_mult, 10)
+            tp = round(live_px - atr * atr_tp_mult, 10)
             strength = int(5 + min(3, vol_ratio) + (1 if adx >= 28 else 0))
             return QuantSetup(
                 symbol=symbol,
@@ -169,15 +199,16 @@ def evaluate_quant_setup(
         # Setup B: Trend Pullback rejection at EMA20
         touched_ema20 = high >= ema20 * 0.997 and close < ema20 and close < open_px
         if (
-            touched_ema20
+            params.enable_pullback
+            and touched_ema20
             and close < ema200
             and 40 <= rsi <= 60
             and macd_hist < macd_prev
             and minus_di > plus_di
         ):
-            sl = round(max(high + atr * 0.4, live_px + atr * atr_sl_mult), 6)
+            sl = round(max(high + atr * 0.4, live_px + atr * atr_sl_mult), 10)
             risk_dist = max(sl - live_px, atr * 0.8)
-            tp = round(live_px - risk_dist * (atr_tp_mult / atr_sl_mult), 6)
+            tp = round(live_px - risk_dist * (atr_tp_mult / atr_sl_mult), 10)
             strength = int(4 + (1 if vol_ratio >= 1.2 else 0) + (1 if adx >= 25 else 0))
             return QuantSetup(
                 symbol=symbol,
