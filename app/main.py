@@ -2,7 +2,8 @@ import json
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from app.backtest.engine import run_v3_quant_backtest
+from dataclasses import replace
+from app.backtest.portfolio import config_from_settings, run_portfolio_backtest
 from app.collectors.market import MarketCollector
 from app.config import get_settings
 from app.db import db
@@ -20,16 +21,9 @@ app = FastAPI(title="Quant+AI Futures Trading Agent v3 API", version="3.0.0", li
 
 
 class BacktestRequest(BaseModel):
-    symbol: str = "BTC/USDT:USDT"
-    timeframe: str = "1h"
-    limit: int = Field(default=1500, ge=250, le=5000)
-    leverage: int = Field(default=3, ge=1, le=10)
-    allow_short: bool = True
-    min_adx: float = 20.0
-    atr_sl_mult: float = 1.5
-    atr_tp_mult: float = 3.0
-    risk_per_trade_pct: float = 0.015
-    enable_breakeven_trailing: bool = True
+    """Portfolio backtest of the CURRENT .env strategy over the given symbols (BTC is always added for the regime filter)."""
+    symbols: list[str] = Field(default_factory=lambda: ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"], max_length=12)
+    candles: int = Field(default=3000, ge=600, le=6000)
     initial_capital: float = 1000.0
 
 
@@ -113,8 +107,9 @@ async def manual_close_position(position_id: int, exit_price: float):
         exit_price=exit_price,
         amount=float(pos["amount"]),
         margin_usd=float(pos["margin_usd"]),
-        risk_usd=float(pos.get("risk_usd") or 15.0),
+        risk_usd=float(pos.get("risk_usd") or 0.0),
         taker_fee_pct=settings.taker_fee_pct,
+        funding_paid_usd=float(pos.get("funding_paid_usd") or 0.0),
     )
     await db.close_position(
         position_id=position_id,
@@ -178,26 +173,21 @@ async def set_kill_switch(state: str):
 
 @app.post("/backtest")
 async def run_backtest(req: BacktestRequest):
+    settings = get_settings()
     market = MarketCollector()
     try:
-        df = await market.fetch_ohlcv_df(req.symbol, timeframe=req.timeframe, limit=req.limit)
-        metrics = run_v3_quant_backtest(
-            df,
-            leverage=req.leverage,
-            allow_short=req.allow_short,
-            min_adx=req.min_adx,
-            atr_sl_mult=req.atr_sl_mult,
-            atr_tp_mult=req.atr_tp_mult,
-            risk_per_trade_pct=req.risk_per_trade_pct,
-            enable_breakeven_trailing=req.enable_breakeven_trailing,
-            initial_capital=req.initial_capital,
-        )
+        symbols = list(dict.fromkeys(["BTC/USDT:USDT", *req.symbols]))
+        data = {s: await market.fetch_history_df(s, settings.timeframe, req.candles) for s in symbols}
+        cfg = replace(config_from_settings(settings), initial_equity=req.initial_capital)
+        result = run_portfolio_backtest(data, None, cfg)
+        metrics = {k: v for k, v in result.items() if not k.startswith("_")}
+        metrics["note"] = "Funding payments are not included in API backtests; use scripts/backtest.py for full history."
         run_id = await db.save_backtest(
-            symbol=req.symbol,
-            timeframe=req.timeframe,
-            strategy_name="v3_quant_htf_atr_trailing",
+            symbol=",".join(symbols),
+            timeframe=settings.timeframe,
+            strategy_name="v3_portfolio",
             params=req.model_dump(),
-            metrics=metrics,
+            metrics=json.loads(json.dumps(metrics, default=float)),
         )
         return {"backtest_id": run_id, "metrics": metrics}
     except Exception as exc:
