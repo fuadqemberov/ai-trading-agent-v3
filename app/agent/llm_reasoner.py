@@ -37,6 +37,16 @@ def _parse_json_verdict(raw_text: str) -> AIVetoDecision:
 
 async def audit_setup_with_ai(context: dict) -> AIVetoDecision:
     settings = get_settings()
+    if not settings.ai_enabled:
+        # Quant-only mode (AI_VETO_MODE=off, or auto without an API key). Explicit and logged,
+        # instead of silently vetoing every trade because the LLM is unreachable.
+        return AIVetoDecision(
+            verdict="APPROVE",
+            conviction=1.0,
+            risk_multiplier=1.0,
+            red_flags=["ai_disabled"],
+            reasoning="AI veto disabled: trade approved by the deterministic quant engine and risk rules only.",
+        )
     user_prompt = f"Audit this proposed Futures setup:\n{json.dumps(context, ensure_ascii=False, indent=2)}"
 
     try:
