@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import time
+from datetime import datetime
 from app.agent.llm_reasoner import audit_setup_with_ai
 from app.collectors.indicators import compute_indicators, extract_latest_snapshot
 from app.collectors.macro_fundamental import fetch_fundamental_snapshot, fetch_macro_snapshot
@@ -9,9 +11,9 @@ from app.collectors.news_web import fetch_rss_news, fetch_web_context
 from app.config import get_settings
 from app.db import db
 from app.execution.alerts import send_telegram_alert
-from app.execution.broker import FuturesBrokerExecutor
+from app.execution.broker import FuturesBrokerExecutor, OrderRejected
 from app.execution.position_manager import monitor_open_positions
-from app.execution.risk import evaluate_risk
+from app.execution.risk import evaluate_risk, precheck_risk, start_symbol_cooldown
 from app.strategy.quant_engine import (
     QuantSetup,
     detect_htf_trend,
@@ -24,6 +26,31 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger("quant-futures-v3")
+
+# Signals already handled, keyed by "<symbol>|<signal candle>". A closed candle keeps producing the
+# same setup on every poll until the next candle closes; without this the bot re-audited (and could
+# enter) the same signal ~30 times per hour at ever worse prices.
+_seen_signals: dict[str, float] = {}
+
+
+async def _signal_already_handled(key: str, ttl_seconds: int) -> bool:
+    if db.redis:
+        return not await db.redis.set(f"signal:seen:{key}", "1", ex=ttl_seconds, nx=True)
+    now = time.time()
+    for k in [k for k, exp in _seen_signals.items() if exp < now]:
+        _seen_signals.pop(k, None)
+    if key in _seen_signals:
+        return True
+    _seen_signals[key] = now + ttl_seconds
+    return False
+
+
+def _signal_age_seconds(signal_time_iso: str | None, timeframe_hours: int) -> float | None:
+    """Seconds elapsed since the signal candle CLOSED."""
+    if not signal_time_iso:
+        return None
+    closed_at = datetime.fromisoformat(signal_time_iso).timestamp() + timeframe_hours * 3600
+    return time.time() - closed_at
 
 
 async def scan_single_coin(
@@ -38,10 +65,11 @@ async def scan_single_coin(
     async with sem:
         try:
             df_primary, df_htf = await asyncio.gather(
-                market.fetch_ohlcv_df(symbol, timeframe=timeframe, limit=230),
-                market.fetch_ohlcv_df(symbol, timeframe=htf_timeframe, limit=220),
+                market.fetch_ohlcv_df(symbol, timeframe=timeframe, limit=settings.ohlcv_limit),
+                market.fetch_ohlcv_df(symbol, timeframe=htf_timeframe, limit=500),
             )
-            if len(df_primary) < 60 or len(df_htf) < 60:
+            # EMA200 on fewer candles is not an EMA200: young listings are skipped, not guessed.
+            if len(df_primary) < 260 or len(df_htf) < 202:
                 return None
 
             # Store latest 2 candles to keep TimescaleDB lean
@@ -74,11 +102,14 @@ async def scan_single_coin(
                 htf_trend=htf_trend,
                 btc_regime=btc_regime,
                 enable_btc_filter=settings.enable_btc_regime_filter,
-                min_adx=settings.min_adx,
-                atr_sl_mult=settings.atr_sl_mult,
-                atr_tp_mult=settings.atr_tp_mult,
+                params=settings.strategy_params,
             )
             if not setup:
+                return None
+
+            age = _signal_age_seconds(snapshot.get("signal_time"), settings.timeframe_hours)
+            if age is None or age > settings.signal_max_age_seconds:
+                logger.debug("Stale signal on %s ignored (age %s s)", symbol, age)
                 return None
 
             return {"setup": setup, "snapshot": snapshot}
@@ -100,6 +131,15 @@ async def audit_and_execute(
     setup: QuantSetup = candidate["setup"]
     snapshot: dict = candidate["snapshot"]
 
+    # 0. One decision per signal candle, and no LLM call for a trade the portfolio cannot take
+    ttl = settings.timeframe_hours * 3600
+    if await _signal_already_handled(f"{setup.symbol}|{snapshot.get('signal_time')}", ttl):
+        return
+    blocked = await precheck_risk(setup)
+    if blocked:
+        logger.info("%s %s skipped before audit: %s", setup.symbol, setup.side, blocked)
+        return
+
     # 1. Funding Rate Crowd Filter BEFORE spending LLM tokens
     funding_rate = await market.fetch_funding_rate(setup.symbol)
     funding_ok, funding_note = passes_funding_crowd_filter(
@@ -113,11 +153,13 @@ async def audit_and_execute(
         return
 
     # 2. Gather News, Web & Fundamental context for AI Veto Audit
-    news, web_ctx, fundamental = await asyncio.gather(
-        fetch_rss_news(setup.symbol),
-        fetch_web_context(setup.symbol),
-        fetch_fundamental_snapshot(setup.symbol),
-    )
+    news, web_ctx, fundamental = [], {}, {}
+    if settings.ai_enabled:  # context is only useful to the LLM; skip the HTTP calls in quant-only mode
+        news, web_ctx, fundamental = await asyncio.gather(
+            fetch_rss_news(setup.symbol),
+            fetch_web_context(setup.symbol),
+            fetch_fundamental_snapshot(setup.symbol),
+        )
 
     context = {
         "proposed_trade": {
@@ -187,17 +229,25 @@ async def audit_and_execute(
         f"Audit Note: {ai_decision.reasoning}",
     ]
 
+    order_res = None
     if verdict.approved:
-        order_res = await broker.open_futures_position(
-            symbol=setup.symbol,
-            side=setup.side,
-            amount=verdict.position_size_base,
-            price=setup.entry_price,
-            leverage=verdict.leverage,
-            margin_mode=verdict.margin_mode,
-            stop_loss=verdict.stop_loss,
-            take_profit=verdict.take_profit,
-        )
+        try:
+            order_res = await broker.open_futures_position(
+                symbol=setup.symbol,
+                side=setup.side,
+                amount=verdict.position_size_base,
+                price=setup.entry_price,
+                leverage=verdict.leverage,
+                margin_mode=verdict.margin_mode,
+                stop_loss=verdict.stop_loss,
+                take_profit=verdict.take_profit,
+            )
+        except OrderRejected as exc:
+            logger.error("Order rejected: %s", exc)
+            alert_lines.append(f"⚠️ Order NOT opened: {exc}")
+
+    if order_res:
+        await start_symbol_cooldown(setup.symbol)
         await db.save_order(
             signal_id=signal_id,
             mode=broker.mode,
@@ -242,6 +292,68 @@ async def audit_and_execute(
     await send_telegram_alert("\n".join(alert_lines))
 
 
+async def run_cycle(market: MarketCollector, broker: FuturesBrokerExecutor, sem: asyncio.Semaphore) -> dict:
+    """One full scan -> monitor -> audit -> execute pass. Returns a small summary (used by tests and the smoke script)."""
+    settings = get_settings()
+    # 1. Detect BTC Market Regime (4h + 1h)
+    btc_regime = await market.detect_btc_regime()
+    if db.redis:
+        await db.redis.set("regime:btc", json.dumps(btc_regime), ex=600)
+
+    # 2. Scan ALL Futures coins (Stage 1: 1 API call)
+    selected_symbols, tickers, summary = await market.scan_all_futures_coins()
+    if db.redis:
+        await db.redis.set("scanner:latest", json.dumps(summary), ex=600)
+
+    # 3. Monitor OPEN positions (Breakeven + ATR Trailing Stop + SL/TP Exits + Live Equity PnL)
+    await monitor_open_positions(tickers, broker, market)
+
+    # 4. Stage 2: Deep Quant Scan (1h + 4h HTF + ADX + Donchian/EMA20 Pullback)
+    scan_results = await asyncio.gather(
+        *(
+            scan_single_coin(
+                sym,
+                settings.timeframe,
+                settings.htf_timeframe,
+                btc_regime,
+                market,
+                sem,
+            )
+            for sym in selected_symbols
+        )
+    )
+    candidates = [r for r in scan_results if r is not None]
+    candidates.sort(key=lambda x: x["setup"].strength, reverse=True)
+
+    logger.info(
+        "Cycle done | BTC=%s ($%s) | perps=%d | scanned=%d | quant_setups=%d",
+        btc_regime["regime"],
+        btc_regime["btc_price"],
+        summary["total_usdt_perps_on_exchange"],
+        len(selected_symbols),
+        len(candidates),
+    )
+
+    # 5. AI Veto Audit & Execution for strongest setups
+    if candidates:
+        macro = await fetch_macro_snapshot()
+        for cand in candidates[: settings.max_ai_calls_per_cycle]:
+            try:
+                await audit_and_execute(
+                    cand,
+                    settings.timeframe,
+                    tickers,
+                    btc_regime,
+                    macro,
+                    market,
+                    broker,
+                )
+            except Exception as exc:
+                logger.exception("Error auditing %s: %s", cand["setup"].symbol, exc)
+
+    return {"btc_regime": btc_regime["regime"], "scanned": len(selected_symbols), "setups": len(candidates)}
+
+
 async def run_forever() -> None:
     settings = get_settings()
     await db.connect()
@@ -250,74 +362,22 @@ async def run_forever() -> None:
     sem = asyncio.Semaphore(settings.scan_concurrency)
 
     logger.info(
-        "Quant+AI Futures Agent v3 started | mode=%s | tf=%s/%s | lev=%sx | risk=%.2f%%/trade | btc_filter=%s",
+        "Quant+AI Futures Agent v3 started | mode=%s | tf=%s/%s | lev=%sx | risk=%.2f%%/trade | btc_filter=%s | ai_veto=%s",
         settings.trading_mode,
         settings.timeframe,
         settings.htf_timeframe,
         settings.effective_leverage,
         settings.risk_per_trade_pct * 100,
         settings.enable_btc_regime_filter,
+        "ON" if settings.ai_enabled else "OFF (quant-only)",
     )
+    if settings.trading_mode == "live" and not settings.ai_enabled and settings.ai_veto_mode != "off":
+        logger.warning("LIVE mode without an LLM key: running quant-only. Set AI_VETO_MODE=off to acknowledge.")
 
     try:
         while True:
             try:
-                # 1. Detect BTC Market Regime (4h + 1h)
-                btc_regime = await market.detect_btc_regime()
-                if db.redis:
-                    await db.redis.set("regime:btc", json.dumps(btc_regime), ex=600)
-
-                # 2. Scan ALL Futures coins (Stage 1: 1 API call)
-                selected_symbols, tickers, summary = await market.scan_all_futures_coins()
-                if db.redis:
-                    await db.redis.set("scanner:latest", json.dumps(summary), ex=600)
-
-                # 3. Monitor OPEN positions (Breakeven + ATR Trailing Stop + SL/TP Exits + Live Equity PnL)
-                await monitor_open_positions(tickers, broker)
-
-                # 4. Stage 2: Deep Quant Scan (1h + 4h HTF + ADX + Donchian/EMA20 Pullback)
-                scan_results = await asyncio.gather(
-                    *(
-                        scan_single_coin(
-                            sym,
-                            settings.timeframe,
-                            settings.htf_timeframe,
-                            btc_regime,
-                            market,
-                            sem,
-                        )
-                        for sym in selected_symbols
-                    )
-                )
-                candidates = [r for r in scan_results if r is not None]
-                candidates.sort(key=lambda x: x["setup"].strength, reverse=True)
-
-                logger.info(
-                    "Cycle done | BTC=%s ($%s) | perps=%d | scanned=%d | quant_setups=%d",
-                    btc_regime["regime"],
-                    btc_regime["btc_price"],
-                    summary["total_usdt_perps_on_exchange"],
-                    len(selected_symbols),
-                    len(candidates),
-                )
-
-                # 5. AI Veto Audit & Execution for strongest setups
-                if candidates:
-                    macro = await fetch_macro_snapshot()
-                    for cand in candidates[: settings.max_ai_calls_per_cycle]:
-                        try:
-                            await audit_and_execute(
-                                cand,
-                                settings.timeframe,
-                                tickers,
-                                btc_regime,
-                                macro,
-                                market,
-                                broker,
-                            )
-                        except Exception as exc:
-                            logger.exception("Error auditing %s: %s", cand["setup"].symbol, exc)
-
+                await run_cycle(market, broker, sem)
             except Exception as exc:
                 logger.exception("Cycle error: %s", exc)
 
