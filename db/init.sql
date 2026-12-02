@@ -76,8 +76,11 @@ CREATE TABLE IF NOT EXISTS positions (
     atr_at_entry      DOUBLE PRECISION NOT NULL DEFAULT 0.0,
     initial_stop_loss DOUBLE PRECISION NOT NULL,
     stop_loss         DOUBLE PRECISION NOT NULL,
-    take_profit       DOUBLE PRECISION NOT NULL,
+    take_profit       DOUBLE PRECISION,          -- NULL = trailing-stop-only exit
     trailing_active   BOOLEAN     NOT NULL DEFAULT FALSE,
+    funding_paid_usd  DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    last_checked_ms   BIGINT,
+    last_trail_candle_ms BIGINT,
     status            TEXT        NOT NULL DEFAULT 'OPEN',
     fees_usd          DOUBLE PRECISION DEFAULT 0.0,
     realized_pnl_usd  DOUBLE PRECISION,
