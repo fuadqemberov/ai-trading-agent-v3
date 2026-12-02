@@ -18,9 +18,8 @@ class AIVetoDecision(BaseModel):
     def normalize_verdict(cls, v: str) -> str:
         if isinstance(v, str):
             upper = v.strip().upper()
-            if upper in ("BUY", "LONG", "SHORT", "SELL", "YES", "PASS"):
+            if upper in ("APPROVE", "APPROVED", "YES", "PASS"):
                 return "APPROVE"
-            if upper in ("HOLD", "REJECT", "NO", "BLOCK"):
-                return "VETO"
-            return upper
+            # Anything else (HOLD, REJECT, or a direction word such as SELL on a LONG audit) is a veto.
+            return "VETO"
         return v

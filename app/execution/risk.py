@@ -3,6 +3,7 @@ from typing import Optional
 from app.agent.schemas import AIVetoDecision
 from app.config import get_settings
 from app.db import db
+from app.execution.sizing import compute_fixed_fractional_size
 from app.strategy.quant_engine import QuantSetup
 
 
@@ -21,58 +22,39 @@ class RiskVerdict:
     take_profit: Optional[float] = None
 
 
-def compute_fixed_fractional_size(
-    *,
-    live_equity_usd: float,
-    free_balance_usd: float,
-    entry_price: float,
-    stop_loss: float,
-    side: str,
-    leverage: int,
-    risk_per_trade_pct: float,
-    max_margin_pct: float,
-    risk_multiplier: float = 1.0,
-) -> tuple[float, float, float, float, float]:
+async def precheck_risk(setup: QuantSetup) -> Optional[str]:
     """
-    Fixed-Fractional Risk Position Sizing:
-    Sizes position dynamically by Stop-Loss distance so every trade risks a controlled % of equity,
-    while clamping SL strictly inside isolated liquidation bounds and capping margin usage.
-    Returns: (clamped_sl, risk_usd, margin_usd, notional_usd, amount_base)
+    Cheap portfolio-level gates, run BEFORE the LLM audit so no tokens are spent on a
+    trade that could never be opened. Returns a block reason, or None when clear.
     """
-    # Liquidation-safe SL boundary (~70% of 1/leverage distance for isolated margin)
-    max_safe_sl_pct = (1.0 / leverage) * 0.70
+    settings = get_settings()
 
-    if side == "LONG":
-        min_safe_sl = entry_price * (1.0 - max_safe_sl_pct)
-        sl = max(stop_loss, min_safe_sl)
-        sl_dist_pct = (entry_price - sl) / entry_price
-    else:
-        max_safe_sl = entry_price * (1.0 + max_safe_sl_pct)
-        sl = min(stop_loss, max_safe_sl)
-        sl_dist_pct = (sl - entry_price) / entry_price
+    if db.redis:
+        if await db.redis.get("risk:kill_switch") == "1":
+            return "Global kill-switch is active"
+        if await db.redis.exists(f"risk:cooldown:{setup.symbol}"):
+            return f"Symbol {setup.symbol} in cooldown"
 
-    # Guard against unrealistically tight SL (< 0.4%)
-    sl_dist_pct = max(sl_dist_pct, 0.004)
+    if db.pool:
+        wallet = await db.get_live_wallet_summary()
+        live_equity = wallet["live_equity_usd"]
+        daily_loss = await db.get_today_realized_loss_usd()
+        max_loss_usd = live_equity * settings.max_daily_loss_pct
+        if daily_loss >= max_loss_usd:
+            return f"Daily loss limit reached (${daily_loss:.2f} >= ${max_loss_usd:.2f})"
 
-    target_risk_usd = live_equity_usd * risk_per_trade_pct * risk_multiplier
-    raw_notional = target_risk_usd / sl_dist_pct
+        if await db.has_open_position(setup.symbol):
+            return f"Already OPEN position on {setup.symbol}"
 
-    # Cap notional by both max_margin_pct and available free balance
-    max_margin_usd = min(live_equity_usd * max_margin_pct, free_balance_usd * 0.95)
-    max_notional_usd = max_margin_usd * leverage
+        open_count = await db.count_open_positions()
+        if open_count >= settings.max_open_positions:
+            return f"Max open positions reached ({open_count}/{settings.max_open_positions})"
 
-    notional_usd = min(raw_notional, max_notional_usd)
-    margin_usd = notional_usd / leverage
-    actual_risk_usd = notional_usd * sl_dist_pct
-    amount_base = notional_usd / entry_price
+        same_dir_count = await db.count_open_positions_by_side(setup.side)
+        if same_dir_count >= settings.max_same_direction_positions:
+            return f"Correlation guard: already {same_dir_count} open {setup.side} positions"
 
-    return (
-        round(sl, 6),
-        round(actual_risk_usd, 2),
-        round(margin_usd, 2),
-        round(notional_usd, 2),
-        round(amount_base, 6),
-    )
+    return None
 
 
 async def evaluate_risk(setup: QuantSetup, ai_decision: AIVetoDecision) -> RiskVerdict:
@@ -89,48 +71,13 @@ async def evaluate_risk(setup: QuantSetup, ai_decision: AIVetoDecision) -> RiskV
             leverage=leverage,
         )
 
+    # Re-check: the LLM call takes seconds and another position may have been opened meanwhile.
+    blocked = await precheck_risk(setup)
     wallet = await db.get_live_wallet_summary()
     live_equity = wallet["live_equity_usd"]
     free_balance = wallet["free_balance_usd"]
-
-    if db.redis:
-        if await db.redis.get("risk:kill_switch") == "1":
-            return RiskVerdict(approved=False, note="Global kill-switch is active", leverage=leverage, live_equity_usd=live_equity)
-
-        if await db.redis.exists(f"risk:cooldown:{setup.symbol}"):
-            return RiskVerdict(approved=False, note=f"Symbol {setup.symbol} in cooldown", leverage=leverage, live_equity_usd=live_equity)
-
-        daily_loss = float(await db.redis.get("risk:daily_loss_usd") or 0.0)
-        max_loss_usd = live_equity * settings.max_daily_loss_pct
-        if daily_loss >= max_loss_usd:
-            return RiskVerdict(
-                approved=False,
-                note=f"Daily loss limit reached (${daily_loss:.2f} >= ${max_loss_usd:.2f})",
-                leverage=leverage,
-                live_equity_usd=live_equity,
-            )
-
-    if db.pool:
-        if await db.has_open_position(setup.symbol):
-            return RiskVerdict(approved=False, note=f"Already OPEN position on {setup.symbol}", leverage=leverage, live_equity_usd=live_equity)
-
-        open_count = await db.count_open_positions()
-        if open_count >= settings.max_open_positions:
-            return RiskVerdict(
-                approved=False,
-                note=f"Max open positions reached ({open_count}/{settings.max_open_positions})",
-                leverage=leverage,
-                live_equity_usd=live_equity,
-            )
-
-        same_dir_count = await db.count_open_positions_by_side(setup.side)
-        if same_dir_count >= settings.max_same_direction_positions:
-            return RiskVerdict(
-                approved=False,
-                note=f"Correlation guard: already {same_dir_count} open {setup.side} positions",
-                leverage=leverage,
-                live_equity_usd=live_equity,
-            )
+    if blocked:
+        return RiskVerdict(approved=False, note=blocked, leverage=leverage, live_equity_usd=live_equity)
 
     clamped_sl, risk_usd, margin_usd, notional_usd, amount_base = compute_fixed_fractional_size(
         live_equity_usd=live_equity,
@@ -147,15 +94,14 @@ async def evaluate_risk(setup: QuantSetup, ai_decision: AIVetoDecision) -> RiskV
     if amount_base <= 0 or margin_usd < 5.0:
         return RiskVerdict(approved=False, note="Insufficient free balance or position too small", leverage=leverage, live_equity_usd=live_equity)
 
-    # Ensure TP reflects at least 2.0 R:R relative to clamped SL
-    sl_dist = abs(setup.entry_price - clamped_sl)
-    if setup.side == "LONG":
-        tp = max(setup.take_profit, round(setup.entry_price + sl_dist * 2.0, 6))
-    else:
-        tp = min(setup.take_profit, round(setup.entry_price - sl_dist * 2.0, 6))
-
-    if db.redis:
-        await db.redis.setex(f"risk:cooldown:{setup.symbol}", settings.cooldown_minutes * 60, "1")
+    tp: Optional[float] = None
+    if settings.use_take_profit and setup.take_profit:
+        # Keep at least 2.0 R:R relative to the (possibly clamped) stop
+        sl_dist = abs(setup.entry_price - clamped_sl)
+        if setup.side == "LONG":
+            tp = max(setup.take_profit, round(setup.entry_price + sl_dist * 2.0, 8))
+        else:
+            tp = min(setup.take_profit, round(setup.entry_price - sl_dist * 2.0, 8))
 
     return RiskVerdict(
         approved=True,
@@ -170,3 +116,10 @@ async def evaluate_risk(setup: QuantSetup, ai_decision: AIVetoDecision) -> RiskV
         stop_loss=clamped_sl,
         take_profit=tp,
     )
+
+
+async def start_symbol_cooldown(symbol: str) -> None:
+    """Called only after an order was actually opened (a rejected order must not lock the symbol)."""
+    settings = get_settings()
+    if db.redis and settings.cooldown_minutes > 0:
+        await db.redis.setex(f"risk:cooldown:{symbol}", settings.cooldown_minutes * 60, "1")
