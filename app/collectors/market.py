@@ -53,14 +53,17 @@ class MarketCollector:
         """
         await self.ensure_markets()
         btc_sym = "BTC/USDT:USDT" if "BTC/USDT:USDT" in self.exchange.markets else "BTC/USDT"
-        df_htf = await self.fetch_ohlcv_df(btc_sym, timeframe=self.settings.htf_timeframe, limit=220)
+        df_htf = await self.fetch_ohlcv_df(btc_sym, timeframe=self.settings.htf_timeframe, limit=500)
         df_1h = await self.fetch_ohlcv_df(btc_sym, timeframe=self.settings.timeframe, limit=50)
 
         ind_htf = compute_indicators(df_htf)
         closed_htf = ind_htf.iloc[-2]
         live_px = float(df_1h.iloc[-1]["close"])
-        px_4h_ago = float(df_1h.iloc[-5]["close"]) if len(df_1h) >= 5 else live_px
-        change_4h_pct = ((live_px / px_4h_ago) - 1.0) * 100.0
+        # "4h shock" measured in candles of the execution timeframe (was hard-coded to 4 x 1h candles,
+        # which silently became a 16h window as soon as TIMEFRAME=4h was used).
+        bars_back = max(1, 4 // self.settings.timeframe_hours)
+        px_4h_ago = float(df_1h.iloc[-2 - bars_back]["close"]) if len(df_1h) >= bars_back + 3 else live_px
+        change_4h_pct = ((float(df_1h.iloc[-2]["close"]) / px_4h_ago) - 1.0) * 100.0
 
         ema20 = float(closed_htf["ema_20"])
         ema50 = float(closed_htf["ema_50"])
@@ -171,6 +174,37 @@ class MarketCollector:
         df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
         df["time"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
         return df
+
+    async def fetch_history_df(self, symbol: str, timeframe: str, candles: int) -> pd.DataFrame:
+        """Up to `candles` most recent candles, paginated (single requests are capped by the exchange)."""
+        tf_ms = self.exchange.parse_timeframe(timeframe) * 1000
+        since = self.exchange.milliseconds() - candles * tf_ms
+        raw = await self.fetch_ohlcv_since(symbol, timeframe, since, max_pages=candles // 1000 + 2)
+        df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
+        return df.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+
+    async def fetch_ohlcv_since(self, symbol: str, timeframe: str, since_ms: int, max_pages: int = 5) -> list[list]:
+        """Raw [ts, o, h, l, c, v] candles from since_ms onward (paginated)."""
+        await self.ensure_markets()
+        out: list[list] = []
+        cursor = since_ms
+        for _ in range(max_pages):
+            batch = await self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, since=cursor, limit=1000)
+            if not batch:
+                break
+            out.extend(batch)
+            if len(batch) < 1000:
+                break
+            cursor = int(batch[-1][0]) + 1
+        return out
+
+    async def fetch_funding_history(self, symbol: str, since_ms: int) -> list[tuple[int, float]]:
+        """Settled funding payments [(timestamp_ms, rate)] since since_ms. Empty list on failure."""
+        try:
+            rows = await self.exchange.fetch_funding_rate_history(symbol, since=since_ms, limit=100)
+            return [(int(r["timestamp"]), float(r["fundingRate"])) for r in rows if r.get("fundingRate") is not None]
+        except Exception:
+            return []
 
     async def fetch_funding_rate(self, symbol: str) -> Optional[float]:
         try:
