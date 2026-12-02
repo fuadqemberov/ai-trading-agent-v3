@@ -61,7 +61,7 @@ class Database:
                     atr_at_entry      DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                     initial_stop_loss DOUBLE PRECISION NOT NULL,
                     stop_loss         DOUBLE PRECISION NOT NULL,
-                    take_profit       DOUBLE PRECISION NOT NULL,
+                    take_profit       DOUBLE PRECISION,
                     trailing_active   BOOLEAN     NOT NULL DEFAULT FALSE,
                     status            TEXT        NOT NULL DEFAULT 'OPEN',
                     fees_usd          DOUBLE PRECISION DEFAULT 0.0,
@@ -79,6 +79,11 @@ class Database:
             await conn.execute("ALTER TABLE positions ADD COLUMN IF NOT EXISTS trailing_active BOOLEAN NOT NULL DEFAULT FALSE;")
             await conn.execute("ALTER TABLE positions ADD COLUMN IF NOT EXISTS fees_usd DOUBLE PRECISION DEFAULT 0.0;")
             await conn.execute("ALTER TABLE positions ADD COLUMN IF NOT EXISTS r_multiple DOUBLE PRECISION;")
+            # v3.1: trailing-only exits (no TP), funding accrual and candle-accurate paper fills
+            await conn.execute("ALTER TABLE positions ALTER COLUMN take_profit DROP NOT NULL;")
+            await conn.execute("ALTER TABLE positions ADD COLUMN IF NOT EXISTS funding_paid_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0;")
+            await conn.execute("ALTER TABLE positions ADD COLUMN IF NOT EXISTS last_checked_ms BIGINT;")
+            await conn.execute("ALTER TABLE positions ADD COLUMN IF NOT EXISTS last_trail_candle_ms BIGINT;")
 
     async def close(self) -> None:
         if self.pool:
@@ -215,7 +220,7 @@ class Database:
         risk_usd: float,
         atr_at_entry: float,
         stop_loss: float,
-        take_profit: float,
+        take_profit: Optional[float],
     ) -> int:
         assert self.pool is not None
         row = await self.pool.fetchrow(
@@ -281,6 +286,40 @@ class Database:
             trailing_active,
         )
 
+    async def update_position_progress(
+        self,
+        position_id: int,
+        *,
+        last_checked_ms: int,
+        funding_paid_usd: float,
+        last_trail_candle_ms: Optional[int],
+    ) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            UPDATE positions
+            SET last_checked_ms = $2, funding_paid_usd = $3,
+                last_trail_candle_ms = COALESCE($4, last_trail_candle_ms)
+            WHERE id = $1
+            """,
+            position_id,
+            last_checked_ms,
+            funding_paid_usd,
+            last_trail_candle_ms,
+        )
+
+    async def get_today_realized_loss_usd(self) -> float:
+        """Sum of losing trades closed since 00:00 UTC (survives restarts, unlike a Redis counter)."""
+        assert self.pool is not None
+        val = await self.pool.fetchval(
+            """
+            SELECT COALESCE(-SUM(realized_pnl_usd), 0.0) FROM positions
+            WHERE status != 'OPEN' AND realized_pnl_usd < 0
+              AND closed_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+            """
+        )
+        return float(val or 0.0)
+
     async def close_position(
         self,
         *,
@@ -339,7 +378,7 @@ class Database:
             """
         )
         realized_pnl = float(realized_row["total_realized_pnl"] or 0.0)
-        equity = max(10.0, round(settings.initial_equity_usd + realized_pnl, 2))
+        equity = max(0.0, round(settings.initial_equity_usd + realized_pnl, 2))
         used_margin = round(float(open_row["used_margin"] or 0.0), 2)
         free_balance = round(max(0.0, equity - used_margin), 2)
         roi_pct = round((realized_pnl / settings.initial_equity_usd) * 100.0, 2) if settings.initial_equity_usd > 0 else 0.0
